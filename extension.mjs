@@ -15,11 +15,24 @@ const short = (m) => (typeof m === "string" && m.includes("/") ? m.split("/").po
 let swap = null; // { from, effort } once a switch is verified applied; null = no active swap
 let lastRestoreError = null; // cleared on success; reported by status until then
 let lastCompactionModel = null;
-const startModels = new Map(); // compactionAttemptId -> model
+const startModels = new Map(); // compactionAttemptId -> { model, at }
+const STALE_ATTEMPT_MS = 15 * 60 * 1000; // an attempt older than this never completes
+
+// Drop attempts that will never complete (missing completion event), so the
+// error-hook gate can't stay armed forever on a stale entry. `now` is a
+// parameter for tests; callers use the default.
+export function pruneStartModels(now = Date.now()) {
+  for (const [id, entry] of startModels) {
+    if (now - entry.at >= STALE_ATTEMPT_MS) startModels.delete(id);
+  }
+  return startModels.size;
+}
 let chain = Promise.resolve(); // serializes event/hook work; never rejects
 
 function enqueue(fn) {
-  chain = chain.then(fn);
+  // Construction-safe: the trailing catch keeps the chain resolved even if
+  // a future caller throws, so one bad handler can't disable the guard.
+  chain = chain.then(fn).catch(() => {});
   return chain;
 }
 
@@ -64,10 +77,21 @@ function onManagedProvider(live, modelId) {
   return typeof modelId === "string" && modelId.startsWith(`${PROVIDER_ID}/`);
 }
 
+function targetProvider(target) {
+  return target.includes("/") ? target.split("/")[0] : PROVIDER_ID;
+}
+
+function liveMatchesTarget(live, target) {
+  if (!live?.modelId || short(live.modelId) !== short(target)) return false;
+  // Unattributed legacy selections omit providerId: the short match is all we have.
+  if (!live.providerId) return true;
+  return live.providerId === targetProvider(target);
+}
+
 function isFallbackModel(modelId) {
-  return (
-    modelId === FALLBACK_MODEL || modelId === FALLBACK_SHORT || short(modelId) === FALLBACK_SHORT
-  );
+  // Exact forms only: a short-name match must not reach across providers
+  // (evil-pid/deepseek-v4.1-flash is not our fallback).
+  return modelId === FALLBACK_MODEL || modelId === FALLBACK_SHORT;
 }
 
 // Switch via RPC and verify it actually applied: session.setModel returns
@@ -94,8 +118,9 @@ async function switchToVerified(target, effort) {
   if (!live?.modelId) {
     return { applied: false, reason: "switch sent but live model unreadable; not recording a swap" };
   }
-  if (short(live.modelId) !== short(target) || !onManagedProvider(live, live.modelId)) {
-    return { applied: false, reason: `live model is ${live.modelId}, not ${target}` };
+  if (!liveMatchesTarget(live, target)) {
+    const who = live.providerId ? `${live.modelId} (${live.providerId})` : `${live.modelId} (unattributed)`;
+    return { applied: false, reason: `live model is ${who}, not ${target}` };
   }
   return { applied: true, reason: "" };
 }
@@ -103,8 +128,14 @@ async function switchToVerified(target, effort) {
 async function maybeSwitchToFallback(reason) {
   if (swap) return; // a swap is already active; never stack or loop
   const live = await getLiveModel();
-  const current = live?.modelId ?? lastCompactionModel;
-  if (!current || !onManagedProvider(live, current)) return; // only manage our OpenCode Go models
+  if (!live?.modelId) {
+    // Never switch blind: a switch that applies but fails verification would
+    // leave the model changed with no swap recorded, so nothing restores it.
+    await safeLog("compaction-guard: compaction failed but the live model is unreadable; not switching blind. Will retry on the next failure.");
+    return;
+  }
+  const current = live.modelId;
+  if (!onManagedProvider(live, current)) return; // only manage our OpenCode Go models
   if (isFallbackModel(current)) return; // already on the fallback
   // Capture the way back BEFORE switching: after the swap the live model and
   // effort describe the fallback, not the session's original setup.
@@ -125,7 +156,7 @@ async function maybeSwitchToFallback(reason) {
 
 async function maybeRestore(successModel) {
   if (!swap) return;
-  if (successModel === undefined || successModel === null) {
+  if (successModel === undefined || successModel === null || successModel === "") {
     // Model unknown (omitted everywhere): keep the swap and retry on the next
     // success rather than stranding the session on the fallback silently.
     await safeLog("compaction-guard: compaction succeeded but the model is unknown; keeping the DeepSeek swap until a success on a known model.");
@@ -156,20 +187,21 @@ async function maybeRestore(successModel) {
 
 async function handleEventInner(event) {
   if (event?.agentId) return; // subagent compaction: never swap the session for it
+  pruneStartModels();
   if (event?.type === "session.compaction_start") {
     const d = event.data ?? {};
-    if (d.compactionAttemptId && d.model) startModels.set(d.compactionAttemptId, d.model);
+    if (d.compactionAttemptId && d.model) startModels.set(d.compactionAttemptId, { model: d.model, at: Date.now() });
     if (d.model) lastCompactionModel = d.model;
   } else if (event?.type === "session.compaction_complete") {
     const d = event.data ?? {};
-    const attemptModel =
-      (d.compactionAttemptId && startModels.get(d.compactionAttemptId)) || d.model || lastCompactionModel;
+    const started = d.compactionAttemptId && startModels.get(d.compactionAttemptId);
+    const attemptModel = started?.model || d.model || lastCompactionModel;
     if (d.compactionAttemptId) startModels.delete(d.compactionAttemptId);
     if (d.success === false) {
       lastCompactionModel = attemptModel;
       await maybeSwitchToFallback(d.error ?? d.failureReason ?? "compaction failed");
     } else if (d.success === true) {
-      await maybeRestore(d.model ?? attemptModel);
+      await maybeRestore(d.model || attemptModel);
     }
   }
 }
@@ -192,7 +224,7 @@ const session = await joinSession({
         if (!/compaction/i.test(input?.error ?? "")) return;
         // Only with a compaction attempt actually in flight: a bare "compact"
         // mention in an unrelated error must never downgrade the model.
-        if (startModels.size === 0) return;
+        if (pruneStartModels() === 0) return;
         await maybeSwitchToFallback("model-call error mentioning compaction");
       });
     },
