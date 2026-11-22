@@ -66,6 +66,18 @@ export async function joinSession(config) {
           if (mode === "confirmation") return { status: "confirmation_required" };
           if (mode === "reject") throw new Error(session._rejectMessage);
           if (mode === "stale") return { modelId: modelId };
+          if (mode === "evil-unattributed") {
+            let euEff = reasoningEffort;
+            if (euEff === undefined) { euEff = session._live ? session._live.reasoningEffort : null; }
+            session._live = { modelId: "${EVIL_DEEP}", reasoningEffort: euEff };
+            return { modelId: modelId };
+          }
+          if (mode === "matching-unattributed") {
+            let muEff = reasoningEffort;
+            if (muEff === undefined) { muEff = session._live ? session._live.reasoningEffort : null; }
+            session._live = { modelId: modelId, reasoningEffort: muEff };
+            return { modelId: modelId };
+          }
           let providerId = null;
           if (typeof modelId === "string" && modelId.indexOf("/") !== -1) {
             providerId = modelId.split("/")[0];
@@ -497,22 +509,22 @@ try {
   );
 
   // ---- R2a. foreign fallback (other-pid/custom) verifies against target ----
-  const gFFB = await createGuard({ env: { COMPACTION_GUARD_FALLBACK_MODEL: "other-pid/custom" }, live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  const gFFB = await createGuard({ env: { COMPACTION_GUARD_FALLBACK_MODEL: FOREIGN_FALLBACK }, live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
   gFFB.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ffb1", model: SPARK } });
   gFFB.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ffb1", success: false, error: "boom" } });
   const ffbSwapped = await waitFor(async () => (await gFFB.status()).includes("SWAPPED"));
   check(
     "foreignFallback-failure-swapped",
-    ffbSwapped && gFFB.session._switches.length === 1 && gFFB.session._switches[0].modelId === "other-pid/custom",
+    ffbSwapped && gFFB.session._switches.length === 1 && gFFB.session._switches[0].modelId === FOREIGN_FALLBACK,
     `${JSON.stringify(gFFB.session._switches)} ${await gFFB.status()}`
   );
   check(
     "foreignFallback-live-shows-foreign",
-    !!gFFB.session._live && gFFB.session._live.modelId === "other-pid/custom" && gFFB.session._live.providerId === "other-pid",
+    !!gFFB.session._live && gFFB.session._live.modelId === FOREIGN_FALLBACK && gFFB.session._live.providerId === "other-pid",
     JSON.stringify(gFFB.session._live)
   );
-  gFFB.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ffb2", model: "other-pid/custom" } });
-  gFFB.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ffb2", success: true, model: "other-pid/custom" } });
+  gFFB.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ffb2", model: FOREIGN_FALLBACK } });
+  gFFB.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ffb2", success: true, model: FOREIGN_FALLBACK } });
   const ffbRestored = await waitFor(async () => {
     const s = await gFFB.status();
     return s.includes("armed") && !s.includes("SWAPPED");
@@ -529,7 +541,7 @@ try {
   gEvil.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ev1", success: false, error: "boom" } });
   const evilSetup = await waitFor(async () => (await gEvil.status()).includes("SWAPPED"));
   check("evilFallback-setup-swapped", evilSetup === true, await gEvil.status());
-  gEvil.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ev2", success: true, model: "evil-pid/deepseek-v4.1-flash" } });
+  gEvil.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ev2", success: true, model: EVIL_DEEP } });
   const evilArmed = await waitFor(async () => {
     const s = await gEvil.status();
     return s.includes("armed") && !s.includes("SWAPPED");
@@ -542,7 +554,7 @@ try {
   );
   check(
     "evilFallback-log-expected-vs-observed",
-    hasLog(gEvil.session, FALLBACK_SHORT) && hasLog(gEvil.session, "evil-pid/deepseek-v4.1-flash"),
+    hasLog(gEvil.session, FALLBACK_SHORT) && hasLog(gEvil.session, EVIL_DEEP),
     logsText(gEvil.session)
   );
 
@@ -627,6 +639,47 @@ try {
     "prune-disarms-hook",
     pruneHookSwitched === false && gPruneFresh.session._switches.length === 0,
     JSON.stringify(gPruneFresh.session._switches)
+  );
+
+  // ---- R3a. unattributed qualified live must match provider prefix ----
+  const gUnattrWrong = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" }, mode: "evil-unattributed" });
+  gUnattrWrong.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "uw1", model: SPARK } });
+  gUnattrWrong.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "uw1", success: false, error: "boom" } });
+  const uwLogged = await waitFor(() => hasLog(gUnattrWrong.session, "did not apply"));
+  const uwStatus = await gUnattrWrong.status();
+  check(
+    "unattributedWrong-no-swap-armed",
+    uwStatus.includes("armed") && !uwStatus.includes("SWAPPED") && gUnattrWrong.session._switches.length === 1,
+    `${JSON.stringify(gUnattrWrong.session._switches)} ${uwStatus}`
+  );
+  check(
+    "unattributedWrong-honest-log",
+    uwLogged && hasLog(gUnattrWrong.session, "live model is") && hasLog(gUnattrWrong.session, "(unattributed)") && hasLog(gUnattrWrong.session, EVIL_DEEP),
+    logsText(gUnattrWrong.session)
+  );
+  gUnattrWrong.session._mode = "applied";
+  gUnattrWrong.session._live = { modelId: SPARK, providerId: PID, reasoningEffort: "max" };
+  gUnattrWrong.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "uw2", model: SPARK } });
+  gUnattrWrong.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "uw2", success: false, error: "boom2" } });
+  const uwRetry = await waitFor(async () => (await gUnattrWrong.status()).includes("SWAPPED"));
+  check(
+    "unattributedWrong-retry-swaps",
+    uwRetry && gUnattrWrong.session._switches.length === 2,
+    `${JSON.stringify(gUnattrWrong.session._switches)} ${await gUnattrWrong.status()}`
+  );
+  const gUnattrMatch = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" }, mode: "matching-unattributed" });
+  gUnattrMatch.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "um1", model: SPARK } });
+  gUnattrMatch.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "um1", success: false, error: "boom" } });
+  const umSwapped = await waitFor(async () => (await gUnattrMatch.status()).includes("SWAPPED"));
+  check(
+    "unattributedMatching-verifies-swapped",
+    umSwapped && gUnattrMatch.session._switches.length === 1 && gUnattrMatch.session._switches[0].modelId === DEEP,
+    `${JSON.stringify(gUnattrMatch.session._switches)} ${await gUnattrMatch.status()}`
+  );
+  check(
+    "unattributedMatching-live-unattributed",
+    !!gUnattrMatch.session._live && gUnattrMatch.session._live.modelId === DEEP && !gUnattrMatch.session._live.providerId,
+    JSON.stringify(gUnattrMatch.session._live)
   );
 
   console.log(`\n${pass}/${total} passed`);
