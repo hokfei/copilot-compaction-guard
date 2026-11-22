@@ -33,7 +33,7 @@ tool_choice`. The session then needs a manual model switch for every compaction.
 | Variable | Default | Meaning |
 |---|---|---|
 | `COMPACTION_GUARD_PROVIDER_ID` | `c54b9653-0828-4c58-9a6f-bc67320cfea8` | Custom provider whose models the guard manages |
-| `COMPACTION_GUARD_FALLBACK_MODEL` | `deepseek-v4.1-flash` | Short model name to swap to on compaction failure |
+| `COMPACTION_GUARD_FALLBACK_MODEL` | `deepseek-v4.1-flash` | Short model name to swap to on compaction failure, or a full `provider/model` id (used as-is) |
 
 If the custom provider is ever recreated (new id), set
 `COMPACTION_GUARD_PROVIDER_ID` instead of editing code.
@@ -45,5 +45,9 @@ If the custom provider is ever recreated (new id), set
   ignore-foreign-model, stand-down-on-foreign-success, short-form fallback,
   error-hook switch/ignore).
 - Live-verified in throwaway chats: the extension loads (via
-  `compaction_guard_status`), and `setModel` switches spark→DeepSeek and
-  DeepSeek→spark with `sessions.model` confirming each direction.
+  `compaction_guard_status`). The swap/restore paths are covered by the
+  mocked suite (verified `switchTo` outcomes, deferred/confirmation
+  handling, restore with captured provider and effort).
+- A swap can be deferred or need confirmation (model-switch preflight) when
+  the context no longer fits the fallback; in that case the guard logs the
+  outcome and retries on the next failure instead of claiming a swap.

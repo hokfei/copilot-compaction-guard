@@ -12,7 +12,7 @@ const FALLBACK_SHORT = FALLBACK_MODEL.split("/").pop();
 const short = (m) => (typeof m === "string" && m.includes("/") ? m.split("/").pop() : m);
 
 // ---- state (per session: the host forks one process per session) ----
-let swap = null; // { from, effort } once a switch is verified applied; null = no active swap
+let swap = null; // { from, fromProvider, effort } once verified; null = no active swap
 let lastRestoreError = null; // cleared on success; reported by status until then
 let lastCompactionModel = null;
 const startModels = new Map(); // compactionAttemptId -> { model, at }
@@ -101,11 +101,15 @@ function isFallbackModel(modelId) {
 // void and silently discards deferred / confirmation_required outcomes, so a
 // bare call cannot tell "switched" from "queued" from "needs confirmation".
 // Never throws for switch problems — returns { applied, reason } instead.
-async function switchToVerified(target, effort) {
+// No bare-short retry: registry-qualified ids target BYOK models directly
+// (ModelSwitchToRequest docs), so a qualified rejection is terminal rather
+// than a naming problem. Revisit only if a host is observed rejecting it.
+async function switchToVerified(target, effort, providerId = null) {
   let res;
   try {
     res = await session.rpc.model.switchTo({
       modelId: target,
+      ...(providerId ? { providerId } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
     });
   } catch (err) {
@@ -117,7 +121,9 @@ async function switchToVerified(target, effort) {
   if (res?.status === "confirmation_required") {
     return { applied: false, reason: "switch needs confirmation (model-switch compaction preflight)" };
   }
-  const live = await getLiveModel();
+  // Prefer the authoritative post-switch state; fall back to a fresh read
+  // when the response omits it. Either way a mismatch fails loudly.
+  const live = res?.modelState ?? (await getLiveModel());
   if (!live?.modelId) {
     return { applied: false, reason: "switch sent but live model unreadable; not recording a swap" };
   }
@@ -129,7 +135,6 @@ async function switchToVerified(target, effort) {
 }
 
 async function maybeSwitchToFallback(reason) {
-  if (swap) return; // a swap is already active; never stack or loop
   const live = await getLiveModel();
   if (!live?.modelId) {
     // Never switch blind: a switch that applies but fails verification would
@@ -137,12 +142,24 @@ async function maybeSwitchToFallback(reason) {
     await safeLog("compaction-guard: compaction failed but the live model is unreadable; not switching blind. Will retry on the next failure.");
     return;
   }
+  if (swap) {
+    if (!isFallbackModel(live.modelId)) {
+      // The session left the fallback without us (manual change, or a
+      // deferred restore draining late): the swap no longer describes it.
+      // Stand down and respect the live selection; never re-swap here.
+      await safeLog(`compaction-guard: swap no longer applies (live model is ${live.modelId}); standing down.`);
+      swap = null;
+      lastRestoreError = null;
+    }
+    return; // a swap is active (or just retired); never stack or loop
+  }
   const current = live.modelId;
   if (!onManagedProvider(live, current)) return; // only manage our OpenCode Go models
   if (isFallbackModel(current)) return; // already on the fallback
-  // Capture the way back BEFORE switching: after the swap the live model and
-  // effort describe the fallback, not the session's original setup.
+  // Capture the way back BEFORE switching: after the swap the live model,
+  // provider, and effort describe the fallback, not the original setup.
   const from = current;
+  const fromProvider = live.providerId ?? null;
   const effort = live?.reasoningEffort ?? null;
   const res = await switchToVerified(FALLBACK_MODEL, null); // keep current effort on the fallback
   if (!res.applied) {
@@ -150,28 +167,32 @@ async function maybeSwitchToFallback(reason) {
     await safeLog(`compaction-guard: compaction failed on ${short(current)} (${reason}) but the DeepSeek swap did not apply: ${res.reason}`);
     return;
   }
-  swap = { from, effort };
+  swap = { from, fromProvider, effort };
   await safeLog(
     `compaction-guard: compaction failed on ${short(current)} (${reason}); ` +
       `switched to ${FALLBACK_SHORT} for the retry. Your model is restored automatically after compaction succeeds.`
   );
 }
 
-async function maybeRestore(successModel) {
+async function maybeRestore() {
   if (!swap) return;
-  if (successModel === undefined || successModel === null || successModel === "") {
-    // Model unknown (omitted everywhere): keep the swap and retry on the next
-    // success rather than stranding the session on the fallback silently.
-    await safeLog("compaction-guard: compaction succeeded but the model is unknown; keeping the DeepSeek swap until a success on a known model.");
+  // The live selection decides, not the event string: a success event can
+  // name a switch-target model while the session is still on the fallback.
+  const live = await getLiveModel();
+  if (!live?.modelId) {
+    await safeLog("compaction-guard: compaction succeeded but the live model is unreadable; keeping the swap until a success with a readable model.");
     return;
   }
-  if (!isFallbackModel(successModel)) {
-    await safeLog(`compaction-guard: expected success on ${FALLBACK_SHORT} but compaction ran on ${successModel} (manual switch?) — standing down.`);
+  if (!isFallbackModel(live.modelId)) {
+    await safeLog(`compaction-guard: expected to still be on ${FALLBACK_SHORT} but live model is ${live.modelId} (manual switch?) — standing down.`);
     swap = null;
     lastRestoreError = null;
     return;
   }
-  const res = await switchToVerified(swap.from, swap.effort);
+  // Omitting a null effort keeps the session's current effort — including a
+  // change made while swapped. An explicit null would wipe an intervening
+  // user choice, so omission is the least surprising restore.
+  const res = await switchToVerified(swap.from, swap.effort, swap.fromProvider);
   if (!res.applied) {
     // Keep the swap: the next successful compaction retries the restore, and
     // status keeps reporting the active swap instead of a false "armed".
@@ -202,9 +223,16 @@ async function handleEventInner(event) {
     if (d.compactionAttemptId) startModels.delete(d.compactionAttemptId);
     if (d.success === false) {
       lastCompactionModel = attemptModel;
+      // outcomeReason by definition means an expected non-application
+      // (cancellation, no applicable history): not a failure, no swap.
+      // Bare `outcome` values are undocumented, so only the reason gates.
+      if (d.outcomeReason) {
+        await safeLog(`compaction-guard: compaction did not apply (${d.outcomeReason}); leaving the model alone.`);
+        return;
+      }
       await maybeSwitchToFallback(d.error ?? d.failureReason ?? "compaction failed");
     } else if (d.success === true) {
-      await maybeRestore(d.model || attemptModel);
+      await maybeRestore();
     }
   }
 }
@@ -223,12 +251,16 @@ const session = await joinSession({
     // Backup signal: if a compaction failure ever surfaces without a completion event.
     onErrorOccurred: async (input) => {
       await enqueue(async () => {
-        if (input?.errorContext !== "model_call") return;
-        if (!/compaction/i.test(input?.error ?? "")) return;
-        // Only with a compaction attempt actually in flight: a bare "compact"
-        // mention in an unrelated error must never downgrade the model.
-        if (pruneStartModels() === 0) return;
-        await maybeSwitchToFallback("model-call error mentioning compaction");
+        try {
+          if (input?.errorContext !== "model_call") return;
+          if (!/compaction/i.test(input?.error ?? "")) return;
+          // Only with a compaction attempt actually in flight: a bare "compact"
+          // mention in an unrelated error must never downgrade the model.
+          if (pruneStartModels() === 0) return;
+          await maybeSwitchToFallback("model-call error mentioning compaction");
+        } catch (err) {
+          await safeLog(`compaction-guard: internal error: ${err?.message ?? err}`, { ephemeral: true });
+        }
       });
     },
   },
