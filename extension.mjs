@@ -83,14 +83,17 @@ function targetProvider(target) {
 
 function liveMatchesTarget(live, target) {
   if (!live?.modelId || short(live.modelId) !== short(target)) return false;
-  // Unattributed legacy selections omit providerId: the short match is all we have.
-  if (!live.providerId) return true;
-  return live.providerId === targetProvider(target);
+  if (live.providerId) return live.providerId === targetProvider(target);
+  // Unattributed but qualified: the provider prefix still identifies it.
+  if (live.modelId.includes("/")) return live.modelId.split("/")[0] === targetProvider(target);
+  // Bare short name with no provider anywhere: the short match is all we have.
+  return true;
 }
 
 function isFallbackModel(modelId) {
-  // Exact forms only: a short-name match must not reach across providers
-  // (evil-pid/deepseek-v4.1-flash is not our fallback).
+  // Exact forms only: a qualified same-short name from another provider is
+  // not our fallback. A bare short name carries no provider, so it is
+  // ambiguous and accepted by necessity.
   return modelId === FALLBACK_MODEL || modelId === FALLBACK_SHORT;
 }
 
@@ -186,8 +189,8 @@ async function maybeRestore(successModel) {
 }
 
 async function handleEventInner(event) {
-  if (event?.agentId) return; // subagent compaction: never swap the session for it
   pruneStartModels();
+  if (event?.agentId) return; // subagent compaction: never swap the session for it
   if (event?.type === "session.compaction_start") {
     const d = event.data ?? {};
     if (d.compactionAttemptId && d.model) startModels.set(d.compactionAttemptId, { model: d.model, at: Date.now() });
