@@ -29,6 +29,8 @@ const DEEP = "c54b9653-0828-4c58-9a6f-bc67320cfea8/deepseek-v4.1-flash";
 const MIMO = "c54b9653-0828-4c58-9a6f-bc67320cfea8/mimo-v2.6-pro";
 const MIMO_SHORT = "mimo-v2.6-pro";
 const FOREIGN = "openai/gpt-xyz";
+const FOREIGN_FALLBACK = "other-pid/custom";
+const EVIL_DEEP = "evil-pid/deepseek-v4.1-flash";
 
 // Hermetic mock: no fs, no homedir, no DB. Programmable switch outcomes,
 // records calls, updates _live ONLY on applied. setModel throws (prod must
@@ -155,13 +157,14 @@ async function createGuard({ env = {}, live = null, mode = "applied" } = {}) {
     const sdkUrl = pathToFileURL(join(dir, "node_modules", "@github", "copilot-sdk", "extension.js")).href;
     const extUrl = pathToFileURL(join(dir, "extension.mjs")).href;
     const { captured } = await import(sdkUrl);
-    await import(extUrl);
+    const extNs = await import(extUrl);
     const session = captured.session;
     const config = captured.config;
     if (live) session._live = { ...live };
     session._mode = mode;
     const status = () => config.tools[0].handler();
-    return { dir, session, config, status };
+    const prune = extNs.pruneStartModels;
+    return { dir, session, config, status, extNs, prune };
   } finally {
     for (const k of KEYS) {
       if (saved[k] === undefined) delete process.env[k];
@@ -491,6 +494,139 @@ try {
     "serialization-single-switch",
     serSwapped && serSecond === false && gSer.session._switches.length === 1,
     `${JSON.stringify(gSer.session._switches)} ${await gSer.status()}`
+  );
+
+  // ---- R2a. foreign fallback (other-pid/custom) verifies against target ----
+  const gFFB = await createGuard({ env: { COMPACTION_GUARD_FALLBACK_MODEL: "other-pid/custom" }, live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  gFFB.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ffb1", model: SPARK } });
+  gFFB.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ffb1", success: false, error: "boom" } });
+  const ffbSwapped = await waitFor(async () => (await gFFB.status()).includes("SWAPPED"));
+  check(
+    "foreignFallback-failure-swapped",
+    ffbSwapped && gFFB.session._switches.length === 1 && gFFB.session._switches[0].modelId === "other-pid/custom",
+    `${JSON.stringify(gFFB.session._switches)} ${await gFFB.status()}`
+  );
+  check(
+    "foreignFallback-live-shows-foreign",
+    !!gFFB.session._live && gFFB.session._live.modelId === "other-pid/custom" && gFFB.session._live.providerId === "other-pid",
+    JSON.stringify(gFFB.session._live)
+  );
+  gFFB.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ffb2", model: "other-pid/custom" } });
+  gFFB.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ffb2", success: true, model: "other-pid/custom" } });
+  const ffbRestored = await waitFor(async () => {
+    const s = await gFFB.status();
+    return s.includes("armed") && !s.includes("SWAPPED");
+  });
+  check(
+    "foreignFallback-restore-original",
+    ffbRestored && gFFB.session._switches.length === 2 && gFFB.session._switches[1].modelId === SPARK,
+    `${JSON.stringify(gFFB.session._switches)} ${await gFFB.status()}`
+  );
+
+  // ---- R2b. evil provider same-short must NOT count as fallback ----
+  const gEvil = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  gEvil.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "ev1", model: SPARK } });
+  gEvil.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ev1", success: false, error: "boom" } });
+  const evilSetup = await waitFor(async () => (await gEvil.status()).includes("SWAPPED"));
+  check("evilFallback-setup-swapped", evilSetup === true, await gEvil.status());
+  gEvil.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "ev2", success: true, model: "evil-pid/deepseek-v4.1-flash" } });
+  const evilArmed = await waitFor(async () => {
+    const s = await gEvil.status();
+    return s.includes("armed") && !s.includes("SWAPPED");
+  });
+  const evilNoSecond = await waitFor(() => gEvil.session._switches.length > 1, { timeout: 300 });
+  check(
+    "evilFallback-stands-down-no-restore",
+    evilArmed && evilNoSecond === false && gEvil.session._switches.length === 1,
+    `${JSON.stringify(gEvil.session._switches)} ${await gEvil.status()}`
+  );
+  check(
+    "evilFallback-log-expected-vs-observed",
+    hasLog(gEvil.session, FALLBACK_SHORT) && hasLog(gEvil.session, "evil-pid/deepseek-v4.1-flash"),
+    logsText(gEvil.session)
+  );
+
+  // ---- R2c. empty-string success retains ----
+  const gEmpty = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  gEmpty.session.emit({ type: "session.compaction_complete", data: { success: false, error: "boom" } });
+  const emptySetup = await waitFor(async () => (await gEmpty.status()).includes("SWAPPED"));
+  check("emptySuccess-setup-swapped", emptySetup === true, await gEmpty.status());
+  gEmpty.session.emit({ type: "session.compaction_complete", data: { success: true, model: "" } });
+  const emptyKept = await waitFor(() => hasLog(gEmpty.session, "keeping the DeepSeek swap"));
+  check("emptySuccess-keeping-log", emptyKept === true, logsText(gEmpty.session));
+  check("emptySuccess-retains-swapped", (await gEmpty.status()).includes("SWAPPED"), await gEmpty.status());
+
+  // ---- R2d. blind: unreadable live must not switch ----
+  const gBlindT = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  gBlindT.session._getCurrentThrows = true;
+  gBlindT.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "bt1", model: SPARK } });
+  gBlindT.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "bt1", success: false, error: "boom" } });
+  const blindTLogged = await waitFor(() => hasLog(gBlindT.session, "not switching blind"));
+  const blindTSwitched = await waitFor(() => gBlindT.session._switches.length > 0, { timeout: 300 });
+  const blindTStatus = await gBlindT.status();
+  check(
+    "blindThrow-no-switch-blind-log",
+    blindTLogged && blindTSwitched === false && gBlindT.session._switches.length === 0 && blindTStatus.includes("armed") && !blindTStatus.includes("SWAPPED"),
+    `${JSON.stringify(gBlindT.session._switches)} ${logsText(gBlindT.session)} ${blindTStatus}`
+  );
+  gBlindT.session._getCurrentThrows = false;
+  gBlindT.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "bt2", model: SPARK } });
+  gBlindT.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "bt2", success: false, error: "boom2" } });
+  const blindTRetry = await waitFor(async () => (await gBlindT.status()).includes("SWAPPED"));
+  check(
+    "blindThrow-retry-swaps",
+    blindTRetry && gBlindT.session._switches.length === 1,
+    `${JSON.stringify(gBlindT.session._switches)} ${await gBlindT.status()}`
+  );
+  const gBlindN = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  gBlindN.session._live = null;
+  gBlindN.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "bn1", model: SPARK } });
+  gBlindN.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "bn1", success: false, error: "boom" } });
+  const blindNLogged = await waitFor(() => hasLog(gBlindN.session, "not switching blind"));
+  const blindNSwitched = await waitFor(() => gBlindN.session._switches.length > 0, { timeout: 300 });
+  const blindNStatus = await gBlindN.status();
+  check(
+    "blindNull-no-switch-blind-log",
+    blindNLogged && blindNSwitched === false && gBlindN.session._switches.length === 0 && blindNStatus.includes("armed") && !blindNStatus.includes("SWAPPED"),
+    `${JSON.stringify(gBlindN.session._switches)} ${logsText(gBlindN.session)} ${blindNStatus}`
+  );
+  gBlindN.session._live = { modelId: SPARK, providerId: PID, reasoningEffort: "max" };
+  gBlindN.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "bn2", model: SPARK } });
+  gBlindN.session.emit({ type: "session.compaction_complete", data: { compactionAttemptId: "bn2", success: false, error: "boom2" } });
+  const blindNRetry = await waitFor(async () => (await gBlindN.status()).includes("SWAPPED"));
+  check(
+    "blindNull-retry-swaps",
+    blindNRetry && gBlindN.session._switches.length === 1,
+    `${JSON.stringify(gBlindN.session._switches)} ${await gBlindN.status()}`
+  );
+
+  // ---- R2e. whitespace env falls back to defaults ----
+  const gWSF = await createGuard({ env: { COMPACTION_GUARD_FALLBACK_MODEL: "   " } });
+  const stWSF = await gWSF.status();
+  check("env-whitespace-fallback-default", stWSF.includes("- fallback model: c54b9653-0828-4c58-9a6f-bc67320cfea8/deepseek-v4.1-flash"), stWSF);
+  const gWSP = await createGuard({ env: { COMPACTION_GUARD_PROVIDER_ID: "   ", COMPACTION_GUARD_FALLBACK_MODEL: "my-short-model" } });
+  const stWSP = await gWSP.status();
+  check("env-whitespace-provider-default", stWSP.includes("- fallback model: c54b9653-0828-4c58-9a6f-bc67320cfea8/my-short-model"), stWSP);
+  const gWSB = await createGuard({ env: { COMPACTION_GUARD_PROVIDER_ID: "   ", COMPACTION_GUARD_FALLBACK_MODEL: "   " } });
+  const stWSB = await gWSB.status();
+  check("env-whitespace-both-default", stWSB.includes("- fallback model: c54b9653-0828-4c58-9a6f-bc67320cfea8/deepseek-v4.1-flash"), stWSB);
+
+  // ---- R2f. prune stale attempts (via sandbox extension namespace) ----
+  const gPruneFresh = await createGuard({ live: { modelId: SPARK, providerId: PID, reasoningEffort: "max" } });
+  const freshSize = gPruneFresh.prune();
+  check("prune-fresh-returns-zero", freshSize === 0, `prune()=${freshSize}`);
+  gPruneFresh.session.emit({ type: "session.compaction_start", data: { compactionAttemptId: "pr1", model: SPARK } });
+  const prInflight = await waitFor(async () => (await gPruneFresh.status()).includes(SPARK));
+  const recentSize = gPruneFresh.prune();
+  check("prune-recent-unchanged", prInflight && recentSize === 1, `prune()=${recentSize} ${await gPruneFresh.status()}`);
+  const futureSize = gPruneFresh.prune(Date.now() + 960000);
+  check("prune-future-drops-to-zero", futureSize === 0, `prune(future)=${futureSize}`);
+  await gPruneFresh.config.hooks.onErrorOccurred({ errorContext: "model_call", error: "Compaction failed badly" });
+  const pruneHookSwitched = await waitFor(() => gPruneFresh.session._switches.length > 0, { timeout: 300 });
+  check(
+    "prune-disarms-hook",
+    pruneHookSwitched === false && gPruneFresh.session._switches.length === 0,
+    JSON.stringify(gPruneFresh.session._switches)
   );
 
   console.log(`\n${pass}/${total} passed`);
