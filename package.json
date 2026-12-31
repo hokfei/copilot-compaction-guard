@@ -1,6 +1,6 @@
 {
   "name": "compaction-guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Automatic DeepSeek fallback when compaction fails on OpenCode Go models, with automatic restore",
   "type": "module",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "https://github.com/hokfei/copilot-compaction-guard.git"
   },
-  "engines": { "node": ">=22.5.0" },
+  "engines": { "node": ">=22.13.0" },
   "scripts": {
     "test": "node scripts/test-guard.mjs"
   }
